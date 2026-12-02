@@ -212,6 +212,34 @@ class TestAdaptadorKafkaS2(unittest.TestCase):
         self.adaptador.consumer.poll.assert_called_once()
         self.adaptador.consumer.close.assert_called_once()
 
+    def test_loop_pausa_consumo_quando_buffer_atinge_limite(self):
+        self.adaptador.producer = MagicMock()
+        self.adaptador.producer.flush.return_value = 0
+        self.adaptador.consumer = criar_consumer_mock()
+
+        self.adaptador.consumer.poll.side_effect = (
+            lambda timeout: self.adaptador._parar.set()
+        )
+
+        with (
+            patch.object(self.adaptador, "_criar_clientes"),
+            patch.object(
+                self.adaptador,
+                "_total_bufferizado",
+                side_effect=[1, 0],
+            ),
+            patch(
+                "components.S2.kafka_adapter.KAFKA_BATCH_MAX_MESSAGES",
+                1,
+            ),
+            patch("components.S2.kafka_adapter.time.sleep") as dormir,
+        ):
+            self.adaptador.executar()
+
+        dormir.assert_called_once_with(0.01)
+        self.adaptador.consumer.poll.assert_called_once()
+        self.adaptador.consumer.close.assert_called_once()
+
     def test_decodificar_mensagem_rejeita_json_invalido(self):
         with self.assertRaisesRegex(
             ValueError, "JSON UTF-8 válido"

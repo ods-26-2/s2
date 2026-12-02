@@ -768,6 +768,10 @@ class AdaptadorKafkaS2:
             while not self._parar.is_set():
                 self._fechar_buffers_maduros()
 
+                if self._total_bufferizado() >= KAFKA_BATCH_MAX_MESSAGES:
+                    time.sleep(0.01)
+                    continue
+
                 mensagem_kafka = self.consumer.poll(
                     KAFKA_POLL_TIMEOUT_SECONDS
                 )
