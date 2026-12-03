@@ -1,0 +1,5 @@
+RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+PASS actual A3: risk=PROHIBITED event=ZONE_ENTER grade=3 action=ALERT
+PASS actual A3: risk=ATTENTION event=OCCUPANCY_ABOVE grade=2 action=ALERT
+A3_CONTRACT_PASS: real A3 command builder and real A3 operational consumer, network disabled

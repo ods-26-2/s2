@@ -1,21 +1,15 @@
-
 services:
   s2:
-    build:
-      context: .
-      dockerfile: Dockerfile
-
-    container_name: ods-s2
-
+    image: ods-s2-substituicao-s2:latest
+    container_name: ods-s2-v210
+    profiles:
+      - production
     command: ["--kafka"]
-
+    env_file:
+      - .env
     environment:
-      KAFKA_BOOTSTRAP_SERVERS: "${KAFKA_BOOTSTRAP_SERVERS:-34.66.235.91:9093}"
-      KAFKA_GROUP_ID: "${KAFKA_GROUP_ID:-ods-s2-consumer}"
-      KAFKA_AUTO_OFFSET_RESET: "${KAFKA_AUTO_OFFSET_RESET:-earliest}"
-      KAFKA_INPUT_TOPICS: "${KAFKA_INPUT_TOPICS:-ods.i2.tracks,ods.i9.ppe_compliance,ods.s1.position,ods.s1.zone_transition,ods.s1.zone_occupancy,ods.session.started,ods.s2.rules.command}"
-
+      S2_STATE_DIR: /app/data/state
     volumes:
       - ./data:/app/data
-
     restart: unless-stopped
+    stop_grace_period: 45s

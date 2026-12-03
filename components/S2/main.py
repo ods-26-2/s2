@@ -1,491 +1,60 @@
-
-"""Ponto de entrada do componente S2 (arquitetura ODS 6c, interfaces 1.0).
-
-Entrada: array de mensagens com envelope comum.
-
-Saída: array de mensagens ods.s2.entity e ods.s2.event.
-
-Artefatos:
-- RULES: regras de processamento.
-- PPE_CATALOG: catálogo de equipamentos de proteção individual.
-"""
-
-from __future__ import annotations
-
+"""ODS S2 replacement: offline or explicitly authorized production Kafka."""
 import argparse
 import json
-import sys
-from collections import Counter
+import logging
 from pathlib import Path
-from typing import Any
+from .config import Settings
+from .contracts import OWNERS,validate,validate_rules
+from .motor_estado_concorrente import MotorGerenciamentoEstadoConcorrente
 
 
-# Importações compatíveis com execução como pacote ou arquivo direto.
-if __package__:
-    from .config import (
-        CAMINHO_ENTRADA_S2,
-        CAMINHO_ENTRADA_S2_FUSAO,
-        CAMINHO_REGRAS_S2,
-        CAMINHO_REGRAS_S2_EXEMPLO,
-        CAMINHO_PPE_CATALOG_S2,
-        CAMINHO_PPE_CATALOG_S2_EXEMPLO,
-        CAMINHO_SAIDA_S2,
-    )
-    from .filtro_ruido_temporal import FiltroRuidoTemporal
-    from .motor_estado_concorrente import MotorGerenciamentoEstadoConcorrente
+def read(p): return json.loads(Path(p).read_text(encoding='utf-8'))
 
-else:
-    from config import (
-        CAMINHO_ENTRADA_S2,
-        CAMINHO_ENTRADA_S2_FUSAO,
-        CAMINHO_REGRAS_S2,
-        CAMINHO_REGRAS_S2_EXEMPLO,
-        CAMINHO_PPE_CATALOG_S2,
-        CAMINHO_PPE_CATALOG_S2_EXEMPLO,
-        CAMINHO_SAIDA_S2,
-    )
-    from filtro_ruido_temporal import FiltroRuidoTemporal
-    from motor_estado_concorrente import MotorGerenciamentoEstadoConcorrente
-
+def initial_rules(path,owner):
+    if path is None: return {}
+    data=read(path)
+    if isinstance(data,dict) and 'rules' in data:
+        if not owner: raise ValueError('Explicit --rules-owner required for a single RULES artifact')
+        return {owner:validate_rules(data)}
+    if not isinstance(data,dict) or not set(data)<=OWNERS: raise ValueError('Expected mapping owner -> RULES artifact')
+    return {o:validate_rules(a) for o,a in data.items()}
 
 class CamadaS2:
-    """Orquestra os mecanismos temporais e o estado do componente S2."""
-
-    
-    def __init__(
-        self,
-        artefato_regras: dict[str, Any] | None = None,
-        artefato_ppe_catalog: dict[str, Any] | None = None,
-    ) -> None:
-        self.filtro_temporal = FiltroRuidoTemporal()
-
-        self.motor_estado = MotorGerenciamentoEstadoConcorrente(
-            filtro_temporal=self.filtro_temporal,
-            artefato_ppe_catalog=artefato_ppe_catalog,
-        )
-
-        if artefato_regras is not None:
-            self.motor_estado.carregar_regras(artefato_regras)
-
-
-    
-    def validar_mensagem_entrada(
-        self,
-        mensagem: Any,
-    ) -> dict[str, Any]:
-        """Valida uma mensagem sem modificar o estado do componente."""
-        return self.motor_estado.validar_mensagem_entrada(mensagem)
-
-    def processar_mensagens(
-        self,
-        fluxo_bruto: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Processa mensagens de entrada conforme os contratos registrados."""
-        return self.motor_estado.processar_mensagens(fluxo_bruto)
-
-    def processar_eventos(
-        self,
-        fluxo_bruto: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Alias compatível com a interface anterior."""
-        return self.processar_mensagens(fluxo_bruto)
-
-
-
-def _ler_json(caminho: Path) -> Any:
-    """Lê um arquivo JSON e apresenta erros de sintaxe com localização."""
-    try:
-        with caminho.open("r", encoding="utf-8") as arquivo:
-            return json.load(arquivo)
-
-    except json.JSONDecodeError as exc:
-        raise ValueError(
-            f"JSON inválido em {caminho}, "
-            f"linha {exc.lineno}, coluna {exc.colno}: {exc.msg}"
-        ) from exc
-
-
-def _ler_mensagens(caminho: Path) -> list[dict[str, Any]]:
-    """Lê e valida a estrutura básica do arquivo de mensagens."""
-    dados = _ler_json(caminho)
-
-    if isinstance(dados, dict):
-        if isinstance(dados.get("messages"), list):
-            dados = dados["messages"]
-        else:
-            dados = [dados]
-
-    if not isinstance(dados, list):
-        raise ValueError(
-            'A raiz do JSON de entrada deve ser uma mensagem, '
-            'um array ou {"messages": [...]}'
-        )
-
-    if not all(isinstance(item, dict) for item in dados):
-        raise ValueError(
-            "Todos os itens do JSON de entrada devem ser "
-            "objetos de mensagem"
-        )
-
-    return dados
-
-
-def _ler_regras(
-    caminho_solicitado: Path | None,
-) -> tuple[dict[str, Any] | None, Path | None]:
-    """Carrega o artefato RULES."""
-
-    if caminho_solicitado is not None:
-        if not caminho_solicitado.exists():
-            raise FileNotFoundError(
-                f"Artefato RULES não encontrado: {caminho_solicitado}"
-            )
-
-        dados = _ler_json(caminho_solicitado)
-
-        if not isinstance(dados, dict):
-            raise ValueError(
-                "O artefato RULES deve ser um objeto JSON "
-                "com artifact_version e rules"
-            )
-
-        return dados, caminho_solicitado
-
-    if CAMINHO_REGRAS_S2.exists():
-        dados = _ler_json(CAMINHO_REGRAS_S2)
-
-        if not isinstance(dados, dict):
-            raise ValueError(
-                "O artefato RULES deve ser um objeto JSON: "
-                f"{CAMINHO_REGRAS_S2}"
-            )
-
-        return dados, CAMINHO_REGRAS_S2
-
-    if CAMINHO_REGRAS_S2_EXEMPLO.exists():
-        dados = _ler_json(CAMINHO_REGRAS_S2_EXEMPLO)
-
-        if not isinstance(dados, dict):
-            raise ValueError(
-                "O arquivo de exemplo RULES deve conter "
-                "um objeto JSON"
-            )
-
-        print(
-            f"[AVISO] {CAMINHO_REGRAS_S2} não existe; "
-            f"usando regras demonstrativas de "
-            f"{CAMINHO_REGRAS_S2_EXEMPLO}. "
-            "Para uso real, forneça seu artefato RULES.",
-            file=sys.stderr,
-        )
-
-        return dados, CAMINHO_REGRAS_S2_EXEMPLO
-
-    return None, None
-
-
-def _validar_ppe_catalog(dados: Any, caminho: Path) -> dict[str, Any]:
-    """Valida a estrutura básica do artefato PPE_CATALOG."""
-
-    if not isinstance(dados, dict):
-        raise ValueError(
-            f"O PPE_CATALOG deve ser um objeto JSON: {caminho}"
-        )
-
-    if not isinstance(dados.get("catalog_version"), str):
-        raise ValueError(
-            f"O PPE_CATALOG de {caminho} deve possuir "
-            "catalog_version como texto"
-        )
-
-    if not isinstance(dados.get("items"), list):
-        raise ValueError(
-            f"O PPE_CATALOG de {caminho} deve possuir "
-            "items como lista"
-        )
-
-    if not isinstance(dados.get("required"), list):
-        raise ValueError(
-            f"O PPE_CATALOG de {caminho} deve possuir "
-            "required como lista"
-        )
-
-    return dados
-
-
-def _ler_ppe_catalog(
-    caminho_solicitado: Path | None,
-) -> tuple[dict[str, Any] | None, Path | None]:
-    """Carrega o artefato PPE_CATALOG.
-
-    Ordem de procura:
-    1. Caminho informado explicitamente por --ppe-catalog.
-    2. Artefato PPE_CATALOG padrão.
-    3. Arquivo demonstrativo.
-
-    Se nenhum arquivo existir, o S2 será executado sem catálogo.
-    """
-
-    if caminho_solicitado is not None:
-        if not caminho_solicitado.exists():
-            raise FileNotFoundError(
-                f"Artefato PPE_CATALOG não encontrado: "
-                f"{caminho_solicitado}"
-            )
-
-        dados = _validar_ppe_catalog(
-            _ler_json(caminho_solicitado),
-            caminho_solicitado,
-        )
-
-        return dados, caminho_solicitado
-
-    if CAMINHO_PPE_CATALOG_S2.exists():
-        dados = _validar_ppe_catalog(
-            _ler_json(CAMINHO_PPE_CATALOG_S2),
-            CAMINHO_PPE_CATALOG_S2,
-        )
-
-        return dados, CAMINHO_PPE_CATALOG_S2
-
-    if CAMINHO_PPE_CATALOG_S2_EXEMPLO.exists():
-        dados = _validar_ppe_catalog(
-            _ler_json(CAMINHO_PPE_CATALOG_S2_EXEMPLO),
-            CAMINHO_PPE_CATALOG_S2_EXEMPLO,
-        )
-
-        print(
-            f"[AVISO] {CAMINHO_PPE_CATALOG_S2} não existe; "
-            f"usando catálogo demonstrativo de "
-            f"{CAMINHO_PPE_CATALOG_S2_EXEMPLO}. "
-            "Para uso real, forneça seu artefato PPE_CATALOG.",
-            file=sys.stderr,
-        )
-
-        return dados, CAMINHO_PPE_CATALOG_S2_EXEMPLO
-
-    return None, None
-
-
-def executar(
-    caminho_entrada: Path,
-    caminho_saida: Path,
-    caminho_regras: Path | None = None,
-    caminho_ppe_catalog: Path | None = None,
-) -> int:
-    """Executa o processamento completo do componente S2."""
-
-    if not caminho_entrada.exists():
-        print(
-            f"[ERRO] Arquivo de entrada não encontrado: "
-            f"{caminho_entrada}",
-            file=sys.stderr,
-        )
-        return 2
-
-    try:
-        # 1. Leitura das mensagens de entrada.
-        mensagens = _ler_mensagens(caminho_entrada)
-
-        # 2. Carregamento dos artefatos.
-        artefato_regras, origem_regras = _ler_regras(
-            caminho_regras
-        )
-
-        artefato_ppe_catalog, origem_ppe_catalog = (
-            _ler_ppe_catalog(caminho_ppe_catalog)
-        )
-
-        # 3. Inicialização da camada S2.
-        s2 = CamadaS2(
-            artefato_regras=artefato_regras,
-            artefato_ppe_catalog=artefato_ppe_catalog,
-        )
-
-        # 4. Processamento das mensagens.
-        mensagens_saida = s2.processar_eventos(mensagens)
-
-        if not isinstance(mensagens_saida, list):
-            raise TypeError(
-                "O motor S2 deveria retornar uma lista de mensagens"
-            )
-
-        if not all(
-            isinstance(item, dict)
-            for item in mensagens_saida
-        ):
-            raise TypeError(
-                "O motor S2 retornou itens que não são "
-                "objetos de mensagem"
-            )
-
-        # 5. Criação do diretório de saída.
-        caminho_saida.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        # 6. Gravação do resultado.
-        with caminho_saida.open(
-            "w",
-            encoding="utf-8",
-        ) as arquivo:
-            json.dump(
-                mensagens_saida,
-                arquivo,
-                indent=2,
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-
-            arquivo.write("\n")
-
-    except (OSError, ValueError, TypeError) as exc:
-        print(
-            f"[ERRO] {exc}",
-            file=sys.stderr,
-        )
-        return 2
-
-    # 7. Resumo da execução.
-    contagem = Counter(
-        str(item.get("schema", "schema_desconhecido"))
-        for item in mensagens_saida
-    )
-
-    print(
-        f"Entrada: {caminho_entrada} "
-        f"({len(mensagens)} mensagens)"
-    )
-
-    print(
-        "Regras: "
-        f"{origem_regras if origem_regras else 'nenhum artefato RULES carregado'}"
-    )
-
-    print(
-        "PPE_CATALOG: "
-        f"{origem_ppe_catalog if origem_ppe_catalog else 'nenhum catálogo carregado'}"
-    )
-
-    if artefato_ppe_catalog is not None:
-        print(
-            "Versão do PPE_CATALOG: "
-            f"{artefato_ppe_catalog['catalog_version']}"
-        )
-
-    print(
-        f"Saída: {caminho_saida} "
-        f"({len(mensagens_saida)} mensagens)"
-    )
-
-    for schema, quantidade in sorted(contagem.items()):
-        print(f"  {schema}: {quantidade}")
-
-    return 0
-
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Processa mensagens do componente S2."
-    )
-
-    parser.add_argument(
-        "--input",
-        "-i",
-        type=Path,
-        default=CAMINHO_ENTRADA_S2,
-        help=(
-            "JSON de mensagens de entrada "
-            f"(padrão: {CAMINHO_ENTRADA_S2})"
-        ),
-    )
-
-    parser.add_argument(
-        "--output",
-        "-o",
-        type=Path,
-        default=CAMINHO_SAIDA_S2,
-        help=(
-            "JSON de mensagens ods.s2.entity/event "
-            f"(padrão: {CAMINHO_SAIDA_S2})"
-        ),
-    )
-
-    parser.add_argument(
-        "--rules",
-        "-r",
-        type=Path,
-        default=None,
-        help=(
-            "Artefato RULES; por padrão procura "
-            f"{CAMINHO_REGRAS_S2} e depois "
-            f"{CAMINHO_REGRAS_S2_EXEMPLO}"
-        ),
-    )
-
-    parser.add_argument(
-        "--ppe-catalog",
-        type=Path,
-        default=None,
-        help=(
-            "Artefato PPE_CATALOG; por padrão procura "
-            f"{CAMINHO_PPE_CATALOG_S2} e depois "
-            f"{CAMINHO_PPE_CATALOG_S2_EXEMPLO}"
-        ),
-    )
-
-    parser.add_argument(
-        "--fusao-mock",
-        action="store_true",
-        help=(
-            "Usa o JSON demonstrativo de duas câmeras "
-            "gerado por gerar_mocks.py, caso a entrada "
-            "padrão esteja selecionada."
-        ),
-    )
-
-    parser.add_argument(
-        "--kafka",
-        action="store_true",
-        help="Executa o S2 consumindo e publicando mensagens via Kafka.",
-    )
-
-    args = parser.parse_args()
-
+    def __init__(self,artefato_regras=None,artefato_ppe_catalog=None,owner='A3'):
+        self.motor_estado=MotorGerenciamentoEstadoConcorrente(catalog=artefato_ppe_catalog)
+        if artefato_regras is not None: self.motor_estado.install(owner,artefato_regras,startup=True)
+    def validar_mensagem_entrada(self,m): return validate(m)
+    def processar_mensagens(self,ms): return self.motor_estado.processar_mensagens(ms)
+    processar_eventos=processar_mensagens
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--kafka',action='store_true'); parser.add_argument('--input','-i',type=Path); parser.add_argument('--output','-o',type=Path,default=Path('data/output_s2/saida_s2.json'))
+    parser.add_argument('--rules','-r',type=Path); parser.add_argument('--rules-owner',choices=sorted(OWNERS)); parser.add_argument('--ppe-catalog',type=Path); parser.add_argument('--status',action='store_true')
+    args=parser.parse_args(); logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s %(message)s')
+    cfg=Settings(); catalog=read(args.ppe_catalog) if args.ppe_catalog else read('data/ppe_catalog.json') if Path('data/ppe_catalog.json').is_file() else None
+    rulefile=args.rules or (Path('data/rules_by_app.json') if Path('data/rules_by_app.json').is_file() else None)
+    if rulefile is None and Path('data/regras_s2.json').is_file():
+        if args.rules_owner: rulefile=Path('data/regras_s2.json')
+        elif args.kafka: raise ValueError('Legacy data/regras_s2.json exists: explicitly migrate to rules_by_app.json or use --rules-owner')
+    rules=initial_rules(rulefile,args.rules_owner)
+    if args.status:
+        import sqlite3
+        db=sqlite3.connect(f'file:{cfg.state.absolute()}/s2.sqlite3?mode=ro',uri=True)
+        row=db.execute('SELECT body FROM checkpoint WHERE id=1').fetchone(); state=json.loads(row[0]) if row else {}
+        print(json.dumps({'rules':state.get('rules',{}),'counters':state.get('counters',{}),'artifacts':state.get('artifacts',{}),'artifact_pending':state.get('artifact_pending',{}),'closed_sessions':len(state.get('closed_sessions',{})),'pending_session_closures':state.get('closures',{}),'inbox':db.execute('SELECT count(*) FROM inbox').fetchone()[0],'outbox':db.execute('SELECT count(*) FROM outbox').fetchone()[0],'quarantine':db.execute('SELECT count(*) FROM quarantine').fetchone()[0]},ensure_ascii=False,indent=2)); db.close(); return 0
     if args.kafka:
-        if __package__:
-            from .kafka_adapter import executar_kafka
-        else:
-            from kafka_adapter import executar_kafka
+        import os
+        if os.getenv('S2_ENABLE_PRODUCTION')!='1': raise RuntimeError('Production disabled: set S2_ENABLE_PRODUCTION=1 only after the old S2 is stopped')
+        from .kafka_adapter import executar_kafka
+        executar_kafka(cfg,catalog,rules); return 0
+    if not args.input: parser.error('Offline mode requires --input; no implicit live or demo mode')
+    engine=MotorGerenciamentoEstadoConcorrente(catalog=catalog,ttl=cfg.ttl,grace=cfg.grace_ms,fusion_ms=cfg.fusion_ms,fusion_m=cfg.fusion_m)
+    for owner,artifact in rules.items(): engine.install(owner,artifact,startup=True)
+    data=read(args.input); messages=data if isinstance(data,list) else data.get('messages')
+    if not isinstance(messages,list): raise ValueError('Input must be an array of 6c envelopes or {messages:[...]}')
+    # Offline batch uses real event time; no Kafka import or network access.
+    output=engine.processar_mensagens(messages); args.output.parent.mkdir(parents=True,exist_ok=True); args.output.write_text(json.dumps(output,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+    print(json.dumps({'input':len(messages),'output':len(output),'counters':engine.state['counters']},ensure_ascii=False)); return 0
 
-        artefato_regras, origem_regras = _ler_regras(args.rules)
-        artefato_ppe_catalog, origem_ppe_catalog = _ler_ppe_catalog(args.ppe_catalog)
-
-        camada_s2 = CamadaS2(
-            artefato_regras=artefato_regras,
-            artefato_ppe_catalog=artefato_ppe_catalog,
-        )
-
-        executar_kafka(camada_s2)
-        return 0
-
-    entrada = args.input
-
-    if (
-        args.fusao_mock
-        and args.input == CAMINHO_ENTRADA_S2
-    ):
-        entrada = CAMINHO_ENTRADA_S2_FUSAO
-
-    return executar(
-        caminho_entrada=entrada,
-        caminho_saida=args.output,
-        caminho_regras=args.rules,
-        caminho_ppe_catalog=args.ppe_catalog,
-    )
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__=='__main__': raise SystemExit(main())

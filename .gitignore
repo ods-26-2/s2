@@ -1,6 +1,5 @@
-.venv/
+.env
+data/state/
+data/output_s2/
 __pycache__/
-.pytest_cache/
-
-# Resultados gerados pelo S2
-/data/output_s2/
+*.pyc

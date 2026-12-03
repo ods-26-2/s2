@@ -1,879 +1,209 @@
+"""Single active S2 process; durable SQLite inbox + state + outbox.
 
-"""Adaptador Kafka do componente S2.
-
-Consome mensagens de entrada, agrupa quadros e mensagens auxiliares
-por sessão e encaminha os lotes ao motor S2. Publica as saídas e
-confirma offsets somente depois da publicação bem-sucedida.
+Kafka offsets are committed in batches only after all consumed records are
+locally durable. The outbox is deleted only after broker delivery succeeds.
+The state volume is essential: at-least-once delivery, not distributed
+exactly-once. A crash after delivery can replay the same message IDs.
 """
-
-from __future__ import annotations
-
 import json
 import logging
 import os
+import sqlite3
 import time
-import threading
-from collections import OrderedDict
-from typing import Any
+import signal
+from collections import defaultdict
+from pathlib import Path
+from .contracts import *
+from .motor_estado_concorrente import MotorGerenciamentoEstadoConcorrente, wall_ms
+from .config import Settings
+from .artifacts import Registry
 
-from confluent_kafka import Consumer, KafkaError, Producer, TopicPartition
+LOG=logging.getLogger('S2.kafka')
 
-try:
-    from .config import (
-        KAFKA_AUTO_OFFSET_RESET,
-        KAFKA_BATCH_MAX_MESSAGES,
-        KAFKA_BOOTSTRAP_SERVERS,
-        KAFKA_ENABLE_AUTO_COMMIT,
-        KAFKA_FRAME_WAIT_MS,
-        KAFKA_GROUP_ID,
-        KAFKA_INPUT_TOPICS,
-        KAFKA_OUTPUT_TOPICS,
-        KAFKA_POLL_TIMEOUT_SECONDS,
-        SINCRONISMO_FUSAO_MS,
-    )
-except ImportError:
-    from config import (
-        KAFKA_AUTO_OFFSET_RESET,
-        KAFKA_BATCH_MAX_MESSAGES,
-        KAFKA_BOOTSTRAP_SERVERS,
-        KAFKA_ENABLE_AUTO_COMMIT,
-        KAFKA_FRAME_WAIT_MS,
-        KAFKA_GROUP_ID,
-        KAFKA_INPUT_TOPICS,
-        KAFKA_OUTPUT_TOPICS,
-        KAFKA_POLL_TIMEOUT_SECONDS,
-        SINCRONISMO_FUSAO_MS,
-    )
-
-
-logger = logging.getLogger("S2.kafka")
-
-
-SCHEMAS_POR_QUADRO = {
-    "ods.i2.tracks",
-    "ods.i9.ppe_compliance",
-    "ods.s1.position",
-}
-
-SCHEMA_BASE_QUADRO = "ods.i2.tracks"
-SCHEMA_COMANDO_REGRAS = "ods.s2.rules.command"
-
-MAX_QUADROS_FECHADOS_MEMORIA = 10000
-
-
-def _decodificar_mensagem(valor: bytes) -> dict[str, Any]:
-    """Decodifica o valor Kafka como um objeto JSON."""
-    try:
-        mensagem = json.loads(valor.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(
-            f"Mensagem Kafka não contém JSON UTF-8 válido: {exc}"
-        ) from exc
-
-    if not isinstance(mensagem, dict):
-        raise ValueError("A mensagem Kafka precisa ser um objeto JSON.")
-
-    schema = mensagem.get("schema")
-
-    if not isinstance(schema, str) or not schema.strip():
-        raise ValueError("Mensagem Kafka sem campo 'schema' válido.")
-
-    return mensagem
-
-
-def _chave_publicacao(mensagem: dict[str, Any]) -> bytes:
-    """Gera uma chave Kafka estável para preservar a ordem por sessão."""
-    chave = (
-        mensagem.get("session_id")
-        or mensagem.get("correlation_id")
-        or mensagem.get("message_id")
-    )
-
-    if not isinstance(chave, str) or not chave.strip():
-        raise ValueError(
-            "Mensagem de saída sem session_id, correlation_id ou message_id."
-        )
-
-    return chave.encode("utf-8")
-
-
-def _chave_quadro(mensagem: dict[str, Any]) -> tuple[str, str, int]:
-    """Extrai a chave de agrupamento de um quadro."""
-    session_id = mensagem.get("session_id")
-    source_id = mensagem.get("source_id")
-    payload = mensagem.get("payload")
-
-    if not isinstance(session_id, str) or not session_id.strip():
-        raise ValueError("Mensagem de quadro sem session_id válido.")
-
-    if not isinstance(source_id, str) or not source_id.strip():
-        raise ValueError("Mensagem de quadro sem source_id válido.")
-
-    if not isinstance(payload, dict):
-        raise ValueError("Mensagem de quadro sem payload válido.")
-
-    frame_index = payload.get("frame_index")
-
-    if isinstance(frame_index, bool) or not isinstance(frame_index, int):
-        raise ValueError("payload.frame_index precisa ser um inteiro.")
-
-    if frame_index < 0:
-        raise ValueError("payload.frame_index não pode ser negativo.")
-
-    return session_id, source_id, frame_index
-
+class DurableStore:
+    def __init__(self,directory,settings,catalog=None):
+        directory=Path(directory); directory.mkdir(parents=True,exist_ok=True)
+        self.cfg=settings; self.catalog=catalog; self.registry=Registry(settings.registry_urls,settings.registry_dir); self.db=sqlite3.connect(directory/'s2.sqlite3',timeout=30)
+        self.db.execute('PRAGMA journal_mode=WAL'); self.db.execute('PRAGMA synchronous=FULL'); self.db.execute('PRAGMA busy_timeout=30000')
+        self.db.executescript('''
+        CREATE TABLE IF NOT EXISTS inbox(id INTEGER PRIMARY KEY AUTOINCREMENT, mid TEXT UNIQUE NOT NULL, arrival INTEGER NOT NULL, schema TEXT NOT NULL, session TEXT, source TEXT, frame INTEGER, body TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS inbox_arrival ON inbox(arrival);
+        CREATE TABLE IF NOT EXISTS seen(mid TEXT PRIMARY KEY, processed INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS checkpoint(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS quarantine(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, topic TEXT, partition INTEGER, offset INTEGER, reason TEXT, body TEXT);
+        CREATE TABLE IF NOT EXISTS stats(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+        '''); self.db.commit()
+        self.engine=self.load_engine()
+    def load_engine(self):
+        row=self.db.execute('SELECT body FROM checkpoint WHERE id=1').fetchone()
+        return MotorGerenciamentoEstadoConcorrente(ttl=self.cfg.ttl,grace=self.cfg.grace_ms,fusion_ms=self.cfg.fusion_ms,fusion_m=self.cfg.fusion_m,state=json.loads(row[0]) if row else None,catalog=self.catalog,registry=self.registry,strict_zones=self.cfg.strict_zones)
+    def stat(self,k,n=1):
+        self.db.execute('INSERT INTO stats VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=value+excluded.value',(k,n))
+    def save_engine(self,outputs):
+        self.db.execute('INSERT INTO checkpoint VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body',(dump(self.engine.state),))
+        self.db.executemany('INSERT INTO outbox(body) VALUES(?)',[(dump(validate_output(m)),) for m in outputs])
+    def bootstrap(self,rules):
+        if not rules: return
+        try:
+            with self.db:
+                self.engine.out=[]
+                for owner,p in rules.items():
+                    # Persistent current configuration wins over initial file.
+                    if owner not in self.engine.state['rules']: self.engine.install(owner,p,startup=True)
+                self.save_engine(self.engine.out)
+        except Exception:
+            self.engine=self.load_engine(); raise
+    def ingest(self,records,arrival=None):
+        at=arrival if arrival is not None else wall_ms()
+        with self.db:
+            for topic,partition,offset,raw in records:
+                self.stat('received:'+topic)
+                try:
+                    m=validate(json.loads(raw),topic)
+                    body=dump(m)
+                except (ValueError,TypeError,KeyError,AttributeError,UnicodeError,OverflowError) as e:
+                    rawtext=raw.decode('utf-8',errors='replace') if isinstance(raw,bytes) else str(raw)
+                    self.db.execute('INSERT INTO quarantine(at,topic,partition,offset,reason,body) VALUES(?,?,?,?,?,?)',(at,topic,partition,offset,str(e),rawtext[:1048576])); self.stat('invalid:'+topic)
+                    LOG.warning('QUARANTINE topic=%s partition=%s offset=%s reason=%s',topic,partition,offset,e); continue
+                mid=m['message_id']; s=m['schema']; p=m['payload']
+                if self.db.execute('SELECT 1 FROM seen WHERE mid=?',(mid,)).fetchone():
+                    if s==RULE_CMD:
+                        self.engine.out=[]
+                        if self.engine.replay_reply(m): self.save_engine(self.engine.out)
+                        else:
+                            # Upgrade from an older checkpoint without the RPC cache.
+                            self.db.execute('DELETE FROM seen WHERE mid=?',(mid,))
+                            self.db.execute('INSERT OR IGNORE INTO inbox(mid,arrival,schema,session,source,frame,body) VALUES(?,?,?,?,?,?,?)',(mid,at,s,None,None,None,body))
+                    self.stat('duplicates:'+topic); continue
+                inserted=self.db.execute('INSERT OR IGNORE INTO inbox(mid,arrival,schema,session,source,frame,body) VALUES(?,?,?,?,?,?,?)',(mid,at,s,m.get('session_id'),m.get('source_id'),p.get('frame_index') if s in FRAME_SCHEMAS else None,body)).rowcount
+                if not inserted: self.stat('duplicates:'+topic)
+    def ready(self,at,force=False):
+        # Scan durable pending metadata, never close a frame on S1 alone.
+        # When I2 is present, wait from I2 arrival, not the earlier S1 arrival.
+        groups=defaultdict(list); ids=[]
+        for row in self.db.execute('SELECT id,arrival,schema,session,source,frame FROM inbox ORDER BY id'):
+            ident,arrival,schema,sid,src,frame=row
+            if schema in FRAME_SCHEMAS: groups[(sid,src,frame)].append(row)
+            elif schema in (RULE_CMD,ARTIFACT) or force or arrival<=at-self.cfg.wait_ms: ids.append(ident)
+        for rows in groups.values():
+            base=[r[1] for r in rows if r[2]==I2]
+            sid,src,fi=rows[0][3:6]; state=self.engine.state['sessions'].get(sid,{})
+            already=str(fi) in state.get('seen_frames',{}).get(src,{})
+            ready=force or (bool(base) and min(base)<=at-self.cfg.wait_ms) or (not base and (already or min(r[1] for r in rows)<=at-self.cfg.grace_ms))
+            if ready: ids.extend(r[0] for r in rows)
+        return sorted(ids)
+    def process_ready(self,at=None,force=False):
+        at=wall_ms() if at is None else at; ids=self.ready(at,force)
+        # Pending transitions have a wall-clock expiry even with no input.
+        expires=any(at-p['arrival']>=self.cfg.grace_ms for s in self.engine.state['sessions'].values() for p in s['pending'].values())
+        control_due=any(p['deadline']<=at for p in self.engine.state['closures'].values()) or any(p['next']<=at and millis(p['descriptor']['valid_from'])<=at for p in self.engine.state['artifact_pending'].values())
+        if not ids and not expires and not control_due: return 0
+        rows=[]
+        for i in range(0,len(ids),500):
+            chunk=ids[i:i+500]; rows.extend(self.db.execute('SELECT id,mid,body FROM inbox WHERE id IN ('+','.join('?' for _ in chunk)+') ORDER BY id',chunk).fetchall())
+        try:
+            selected=set(ids)
+            pending_sessions={sid for ident,sid in self.db.execute('SELECT id,session FROM inbox WHERE session IS NOT NULL') if ident not in selected}
+            outputs=self.engine.process([json.loads(r[2]) for r in rows],wall=at,pending_sessions=pending_sessions)
+            with self.db:
+                self.save_engine(outputs)
+                self.db.executemany('INSERT OR IGNORE INTO seen VALUES(?,?)',[(r[1],at) for r in rows])
+                self.db.executemany('DELETE FROM inbox WHERE id=?',[(r[0],) for r in rows]); self.stat('processed',len(rows))
+        except Exception:
+            self.engine=self.load_engine(); LOG.exception('PROCESS_BATCH_FAILED pending inputs retained; no data deleted'); raise
+        return len(rows)
+    def pending_outputs(self,limit=2000): return [(i,json.loads(b)) for i,b in self.db.execute('SELECT id,body FROM outbox ORDER BY id LIMIT ?',(limit,))]
+    def delivered(self,ids):
+        with self.db:
+            self.db.executemany('DELETE FROM outbox WHERE id=?',[(i,) for i in ids]); self.stat('delivered',len(ids))
+    def summary(self):
+        return {'transport':dict(self.db.execute('SELECT name,value FROM stats')),'engine':self.engine.state['counters'],'rules':{o:{'version':a['artifact_version'],'ids':[r['rule_id'] for r in a['rules']]} for o,a in self.engine.state['rules'].items()},'inbox':self.db.execute('SELECT count(*) FROM inbox').fetchone()[0],'outbox':self.db.execute('SELECT count(*) FROM outbox').fetchone()[0],'quarantine':self.db.execute('SELECT count(*) FROM quarantine').fetchone()[0],'sessions':len(self.engine.state['sessions']),'artifacts':self.engine.state['artifacts'],'artifact_pending':self.engine.state['artifact_pending'],'closed_sessions':len(self.engine.state['closed_sessions'])}
+    def close(self): self.db.close()
 
 class AdaptadorKafkaS2:
-    """Coordena consumo, buffer, processamento e publicação Kafka."""
-
-    def __init__(self, camada_s2: Any) -> None:
-        if camada_s2 is None:
-            raise ValueError("É necessário fornecer uma instância de CamadaS2.")
-
-        if not KAFKA_INPUT_TOPICS:
-            raise ValueError("Nenhum tópico Kafka de entrada foi configurado.")
-
-        if KAFKA_BATCH_MAX_MESSAGES < 1:
-            raise ValueError("KAFKA_BATCH_MAX_MESSAGES precisa ser maior que zero.")
-
-        if KAFKA_FRAME_WAIT_MS < 0:
-            raise ValueError("KAFKA_FRAME_WAIT_MS não pode ser negativo.")
-
-        if KAFKA_POLL_TIMEOUT_SECONDS <= 0:
-            raise ValueError("KAFKA_POLL_TIMEOUT_SECONDS precisa ser positivo.")
-
-        self.camada_s2 = camada_s2
-        self.tempo_espera = KAFKA_FRAME_WAIT_MS / 1000.0
-
-        self.consumer: Consumer | None = None
-        self.producer: Producer | None = None
-        self._parar = threading.Event()
-
-        # session_id -> {
-        #     "inicio": instante_monotônico,
-        #     "registros": [registros da sessão]
-        # }
-        #
-        # Quadros e mensagens auxiliares da mesma sessão ficam juntos.
-        self.janelas: dict[str, dict[str, Any]] = {}
-
-        # Mensagens sem sessão e comandos de regras.
-        # São processados em uma janela independente.
-        self.sem_sessao: list[dict[str, Any]] = []
-
-        # (topic, partition) -> {offset: processado}.
-        self.offsets_pendentes: dict[
-            tuple[str, int], dict[int, bool]
-        ] = {}
-
-        # Lotes processados cujas saídas ainda não foram totalmente
-        # publicadas ou cujos offsets ainda não foram confirmados.
-        self._lotes_pendentes_publicacao: dict[
-            tuple[tuple[str, int, int], ...],
-            dict[str, Any],
-        ] = {}
-
-        # Chaves de quadros já encerrados, para detectar mensagens atrasadas.
-        self.quadros_fechados: OrderedDict[
-            tuple[str, str, int], None
-        ] = OrderedDict()
-
-    def _criar_clientes(self) -> None:
-        """Cria os clientes Kafka usando configurações do ambiente."""
-
-        prefixo = "S2_KAFKA_"
-
-        propriedades_consumer = {
-            "group.id",
-            "group.instance.id",
-            "auto.offset.reset",
-            "enable.auto.commit",
-            "auto.commit.interval.ms",
-            "enable.auto.offset.store",
-            "session.timeout.ms",
-            "heartbeat.interval.ms",
-            "max.poll.interval.ms",
-            "enable.partition.eof",
-            "isolation.level",
-        }
-
-        configuracao_kafka = {
-            ".".join(
-                parte.replace("\0", "_")
-                for parte in nome[len(prefixo):].lower()
-                .replace("__", "\0")
-                .split("_")
-            ): valor.strip()
-            for nome, valor in os.environ.items()
-            if nome.startswith(prefixo) and valor.strip()
-        }
-
-        configuracao_kafka["bootstrap.servers"] = KAFKA_BOOTSTRAP_SERVERS
-        configuracao_kafka["group.id"] = KAFKA_GROUP_ID
-        configuracao_kafka["auto.offset.reset"] = KAFKA_AUTO_OFFSET_RESET
-        configuracao_kafka.setdefault("client.id", KAFKA_GROUP_ID)
-
-        configuracao_kafka["enable.auto.commit"] = KAFKA_ENABLE_AUTO_COMMIT
-        configuracao_kafka["enable.auto.offset.store"] = False
-
-        configuracao_consumer = dict(configuracao_kafka)
-
-        configuracao_producer = {
-            chave: valor
-            for chave, valor in configuracao_kafka.items()
-            if chave not in propriedades_consumer
-        }
-
-        configuracao_producer["enable.idempotence"] = True
-        configuracao_producer["acks"] = "all"
-
-        self.consumer = None
-        self.producer = None
-
+    def __init__(self,settings=None,catalog=None,rules=None):
+        self.cfg=settings or Settings(); self.catalog=catalog; self.rules=rules; self.running=True
+    def run(self):
+        from confluent_kafka import Consumer, Producer, KafkaError, TopicPartition
+        import fcntl
+        cfg=self.cfg; cc,pc=cfg.clients(); cfg.state.mkdir(parents=True,exist_ok=True)
+        lock=open(cfg.state/'instance.lock','a+')
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: lock.close(); raise RuntimeError('Another S2 is using this state volume')
+        store=None; consumer=None; producer=None
         try:
-            self.consumer = Consumer(configuracao_consumer)
-            self.producer = Producer(configuracao_producer)
-
-            self.consumer.subscribe(KAFKA_INPUT_TOPICS)
-
-            logger.info(
-                "Consumidor S2 inscrito nos tópicos: %s",
-                ", ".join(KAFKA_INPUT_TOPICS),
-            )
-
-        except Exception:
-            if self.producer is not None:
-                try:
-                    self.producer.flush(10.0)
-                except Exception:
-                    logger.exception(
-                        "Falha ao encerrar produtor durante inicialização."
-                    )
-
-            if self.consumer is not None:
-                try:
-                    self.consumer.close()
-                except Exception:
-                    logger.exception(
-                        "Falha ao encerrar consumidor durante inicialização."
-                    )
-
-            self.consumer = None
-            self.producer = None
-
-            raise
-
-    def _registrar_offset(self, registro: dict[str, Any]) -> None:
-        """Registra um offset recebido, ainda não processado."""
-        chave = (registro["topic"], registro["partition"])
-
-        self.offsets_pendentes.setdefault(chave, {})[
-            registro["offset"]
-        ] = False
-
-    def _marcar_processados(self, registros: list[dict[str, Any]]) -> None:
-        """Marca registros concluídos e tenta confirmar offsets seguros."""
-        for registro in registros:
-            chave = (registro["topic"], registro["partition"])
-            offset = registro["offset"]
-
-            pendentes = self.offsets_pendentes.get(chave)
-
-            if pendentes is not None and offset in pendentes:
-                pendentes[offset] = True
-
-        self._confirmar_offsets()
-
-
-    def _confirmar_offsets(self) -> None:
-        """Confirma sequências contíguas e trata falhas por partição."""
-        if self.consumer is None:
-            return
-
-        offsets_commit: list[TopicPartition] = []
-        avancos: dict[tuple[str, int], int] = {}
-
-        for chave, pendentes in self.offsets_pendentes.items():
-            if not pendentes:
-                continue
-
-            offsets_ordenados = sorted(pendentes)
-
-            primeiro_pendente = next(
-                (
-                    offset
-                    for offset in offsets_ordenados
-                    if not pendentes[offset]
-                ),
-                None,
-            )
-
-            if primeiro_pendente is not None:
-                proximo_offset = primeiro_pendente
-            else:
-                proximo_offset = offsets_ordenados[-1] + 1
-
-            if proximo_offset <= offsets_ordenados[0]:
-                continue
-
-            topic, partition = chave
-
-            offsets_commit.append(
-                TopicPartition(topic, partition, proximo_offset)
-            )
-            avancos[chave] = proximo_offset
-
-        if not offsets_commit:
-            return
-
-        resultado = self.consumer.commit(
-            offsets=offsets_commit,
-            asynchronous=False,
-        )
-
-        # None representa sucesso conforme o comportamento simulado
-        # utilizado nos testes existentes.
-        if resultado is None:
-            particoes_confirmadas = set(avancos)
-            erros = []
-        else:
-            particoes_confirmadas = set()
-            erros = []
-
-            for particao in resultado:
-                chave = (particao.topic, particao.partition)
-                erro = getattr(particao, "error", None)
-
-                if callable(erro):
-                    erro = erro()
-
-                if erro:
-                    erros.append(f"{chave}: {erro}")
-                elif chave in avancos:
-                    particoes_confirmadas.add(chave)
-
-            for chave in avancos:
-                if (
-                    chave not in particoes_confirmadas
-                    and not any(
-                        erro.startswith(f"{chave}:")
-                        for erro in erros
-                    )
-                ):
-                    erros.append(
-                        f"{chave}: partição sem confirmação do Kafka"
-                    )
-
-        # Remove somente os offsets das partições confirmadas.
-        for chave in particoes_confirmadas:
-            proximo_offset = avancos[chave]
-            pendentes = self.offsets_pendentes[chave]
-
-            for offset in list(pendentes):
-                if offset < proximo_offset:
-                    del pendentes[offset]
-
-            if not pendentes:
-                del self.offsets_pendentes[chave]
-
-        if erros:
-            raise RuntimeError(
-                "Falha ao confirmar offset Kafka: "
-                + "; ".join(erros)
-            )
-
-        logger.debug(
-            "Offsets Kafka confirmados: %s",
-            offsets_commit,
-        )
-
-
-    def _publicar_saidas(self, saidas: list[dict[str, Any]]) -> None:
-        """Publica as saídas do motor e aguarda as confirmações do broker."""
-        if not saidas:
-            return
-
-        if self.producer is None:
-            raise RuntimeError("Produtor Kafka não foi inicializado.")
-
-        erros_entrega: list[str] = []
-
-        def callback_entrega(erro: Any, mensagem: Any) -> None:
-            if erro is not None:
-                erros_entrega.append(str(erro))
-
-        for saida in saidas:
-            if not isinstance(saida, dict):
-                raise ValueError("O motor S2 produziu uma saída inválida.")
-
-            schema = saida.get("schema")
-            topico = KAFKA_OUTPUT_TOPICS.get(schema)
-
-            if topico is None:
-                raise ValueError(
-                    f"Não existe tópico Kafka configurado para o schema {schema!r}."
-                )
-
-            chave = _chave_publicacao(saida)
-
-            valor = json.dumps(
-                saida,
-                ensure_ascii=False,
-                allow_nan=False,
-                separators=(",", ":"),
-            ).encode("utf-8")
-
+            store=DurableStore(cfg.state,cfg,self.catalog); store.bootstrap(self.rules)
+            consumer=Consumer(cc); producer=Producer(pc)
+            md=consumer.list_topics(timeout=10)
+            missing=[t for t in (*cfg.topics,*cfg.outputs.values()) if t not in md.topics or md.topics[t].error is not None]
+            if missing: raise RuntimeError('Required official Kafka topics missing or inaccessible: '+', '.join(missing))
+            def on_assign(c,partitions): LOG.info('ASSIGN %s',partitions)
+            def on_revoke(c,partitions): LOG.warning('REVOKE %s',partitions)
+            consumer.subscribe(list(cfg.topics),on_assign=on_assign,on_revoke=on_revoke)
+            LOG.info('S2_READY broker=%s group=%s reset=%s wait_ms=%s rules=%s',cfg.broker,cfg.group,cfg.reset,cfg.wait_ms,store.summary()['rules'])
+            if not store.engine.state['rules']: LOG.warning('NO_OPERATIONAL_RULES: entities will be published; send official RULES from A3/A5/A8 before simulation')
+            def stop(*_): self.running=False
+            signal.signal(signal.SIGTERM,stop); signal.signal(signal.SIGINT,stop)
+            last_stats=0; last_process=0; last_commit=0; pending_commits={}
+            while self.running:
+                rows=[]; offsets={}
+                # Collect a bounded batch, preserving per-partition order.
+                for msg in consumer.consume(num_messages=cfg.batch,timeout=cfg.poll):
+                    if msg.error():
+                        if msg.error().code()==KafkaError._PARTITION_EOF: continue
+                        if msg.error().fatal(): raise RuntimeError(str(msg.error()))
+                        LOG.warning('KAFKA_CONSUMER_ERROR %s',msg.error()); continue
+                    tp=(msg.topic(),msg.partition()); rows.append((*tp,msg.offset(),msg.value())); offsets[tp]=msg.offset()+1
+                if rows:
+                    store.ingest(rows); pending_commits.update(offsets)
+                if pending_commits and time.monotonic()-last_commit>=1.0:
+                    # Commit only after the durable inbox/quarantine transaction.
+                    # If the broker rejects the commit, re-consumption is deduped.
+                    result=consumer.commit(offsets=[TopicPartition(t,p,o) for (t,p),o in pending_commits.items()],asynchronous=False)
+                    if result and any(x.error for x in result): raise RuntimeError('Commit failed: '+str(result))
+                    pending_commits.clear(); last_commit=time.monotonic()
+                if time.monotonic()-last_process>=0.25:
+                    store.process_ready(); last_process=time.monotonic()
+                self.drain(store,producer)
+                if time.monotonic()-last_stats>=5:
+                    lag={}
+                    for tp in consumer.assignment():
+                        try:
+                            _,high=consumer.get_watermark_offsets(tp,timeout=1,cached=True); pos=consumer.position([tp])[0].offset
+                            if high>=0 and pos>=0: lag[f'{tp.topic}:{tp.partition}']=max(0,high-pos)
+                        except Exception: pass
+                    LOG.info('S2_STATS %s',dump({**store.summary(),'lag_estimate':lag})); last_stats=time.monotonic()
+            LOG.info('S2 stopping; buffered records remain durable')
+            if pending_commits:
+                assigned={(tp.topic,tp.partition) for tp in consumer.assignment()}
+                commit=[TopicPartition(t,p,o) for (t,p),o in pending_commits.items() if (t,p) in assigned]
+                if commit: consumer.commit(offsets=commit,asynchronous=False)
+            # Do not force incomplete frames closed at shutdown; next start restores them.
+            self.drain(store,producer)
+        finally:
+            if consumer: consumer.close()
+            if store: store.close()
+            lock.close()
+    def drain(self,store,producer):
+        batch=store.pending_outputs()
+        if not batch: return
+        ok=[]; errors=[]
+        for i,m in batch:
+            topic=self.cfg.outputs[m['schema']]; k=m.get('session_id') or m.get('correlation_id') or m['message_id']
+            def ack(error,msg,ident=i):
+                if error is None: ok.append(ident)
+                else: errors.append(str(error))
             while True:
                 try:
-                    self.producer.produce(
-                        topic=topico,
-                        key=chave,
-                        value=valor,
-                        on_delivery=callback_entrega,
-                    )
-                    break
-                except BufferError:
-                    self.producer.poll(1.0)
-
-        mensagens_pendentes = self.producer.flush(30.0)
-
-        if mensagens_pendentes:
-            raise RuntimeError(
-                f"{mensagens_pendentes} mensagem(ns) de saída "
-                "não foram confirmadas pelo Kafka."
-            )
-
-        if erros_entrega:
-            raise RuntimeError(
-                "Falha na publicação de saídas Kafka: "
-                + "; ".join(erros_entrega)
-            )
-
-        logger.info("%s mensagem(ns) de saída publicadas.", len(saidas))
-
-    def _processar_registros(self, registros: list[dict[str, Any]]) -> None:
-        """Executa o motor uma vez e publica suas saídas com suporte a retentativas."""
-        if not registros:
-            return
-
-        chave_lote = tuple(
-            sorted(
-                (
-                    registro["topic"],
-                    registro["partition"],
-                    registro["offset"],
-                )
-                for registro in registros
-            )
-        )
-
-        lote = self._lotes_pendentes_publicacao.get(chave_lote)
-
-        if lote is None:
-            mensagens = [registro["mensagem"] for registro in registros]
-            saidas = self.camada_s2.processar_mensagens(mensagens)
-
-            lote = {
-                "saidas": saidas,
-                "publicadas": False,
-            }
-            self._lotes_pendentes_publicacao[chave_lote] = lote
-
-        if not lote["publicadas"]:
-            self._publicar_saidas(lote["saidas"])
-            lote["publicadas"] = True
-
-        self._marcar_processados(registros)
-
-        del self._lotes_pendentes_publicacao[chave_lote]
-
-        logger.info(
-            "Lote processado: %s mensagem(ns) de entrada e %s saída(s).",
-            len(registros),
-            len(lote["saidas"]),
-        )
-
-    def _registrar_quadro_fechado(
-        self,
-        chave: tuple[str, str, int],
-    ) -> None:
-        """Armazena a chave de um quadro encerrado, com limite de memória."""
-        self.quadros_fechados[chave] = None
-        self.quadros_fechados.move_to_end(chave)
-
-        while len(self.quadros_fechados) > MAX_QUADROS_FECHADOS_MEMORIA:
-            self.quadros_fechados.popitem(last=False)
-
-    def _total_bufferizado(self) -> int:
-        """Retorna a quantidade de registros atualmente em buffer."""
-        total_sessoes = sum(
-            len(janela["registros"])
-            for janela in self.janelas.values()
-        )
-
-        return total_sessoes + len(self.sem_sessao)
-
-    def _adicionar_mensagem(
-        self,
-        registro: dict[str, Any],
-        agora: float,
-    ) -> None:
-        """Direciona a mensagem para a janela adequada."""
-        mensagem = registro["mensagem"]
-
-        try:
-            mensagem = self.camada_s2.validar_mensagem_entrada(mensagem)
-        except ValueError as exc:
-            logger.warning(
-                "Mensagem Kafka inválida descartada: topic=%s "
-                "partition=%s offset=%s erro=%s",
-                registro["topic"],
-                registro["partition"],
-                registro["offset"],
-                exc,
-            )
-            self._marcar_processados([registro])
-            return
-
-        registro["mensagem"] = mensagem
-        schema = mensagem["schema"]
-
-        # Comandos de regras são tratados separadamente das sessões.
-        if schema == SCHEMA_COMANDO_REGRAS:
-            self.sem_sessao.append(
-                {
-                    "inicio": agora,
-                    "registro": registro,
-                }
-            )
-
-        elif schema in SCHEMAS_POR_QUADRO:
-            try:
-                chave = _chave_quadro(mensagem)
-            except ValueError as exc:
-                logger.warning(
-                    "Mensagem sem chave de quadro válida descartada: "
-                    "schema=%s topic=%s partition=%s offset=%s erro=%s",
-                    schema,
-                    registro["topic"],
-                    registro["partition"],
-                    registro["offset"],
-                    exc,
-                )
-                self._marcar_processados([registro])
-                return
-
-            if chave in self.quadros_fechados:
-                logger.warning(
-                    "Mensagem atrasada descartada: schema=%s session=%s "
-                    "source=%s frame=%s",
-                    schema,
-                    chave[0],
-                    chave[1],
-                    chave[2],
-                )
-                self._marcar_processados([registro])
-                return
-
-            session_id = chave[0]
-
-            janela = self.janelas.setdefault(
-                session_id,
-                {
-                    "inicio": agora,
-                    "registros": [],
-                },
-            )
-
-            registro["chave_quadro"] = chave
-            janela["registros"].append(registro)
-
-        else:
-            session_id = mensagem.get("session_id")
-
-            if isinstance(session_id, str) and session_id.strip():
-                # Mensagens auxiliares da sessão ficam na mesma janela
-                # dos quadros, preservando a linha temporal do motor.
-                janela = self.janelas.setdefault(
-                    session_id,
-                    {
-                        "inicio": agora,
-                        "registros": [],
-                    },
-                )
-
-                janela["registros"].append(registro)
-
-            else:
-                # Mensagens sem sessão são processadas separadamente.
-                self.sem_sessao.append(
-                    {
-                        "inicio": agora,
-                        "registro": registro,
-                    }
-                )
-
-        total_bufferizado = self._total_bufferizado()
-
-        if total_bufferizado > KAFKA_BATCH_MAX_MESSAGES:
-            raise RuntimeError(
-                "O buffer Kafka ultrapassou KAFKA_BATCH_MAX_MESSAGES. "
-                "A execução será interrompida sem descartar mensagens "
-                "ou fechar quadros prematuramente."
-            )
-
-
-    def _fechar_janelas_maduras(self, agora: float) -> None:
-        """Processa janelas maduras sem perder registros em caso de falha."""
-        sessoes_maduras = [
-            session_id
-            for session_id, janela in self.janelas.items()
-            if agora - janela["inicio"] >= self.tempo_espera
-        ]
-
-        for session_id in sessoes_maduras:
-            janela = self.janelas[session_id]
-
-            registros_por_quadro: dict[
-                tuple[str, str, int], list[dict[str, Any]]
-            ] = {}
-
-            registros_auxiliares: list[dict[str, Any]] = []
-
-            for registro in janela["registros"]:
-                chave = registro.get("chave_quadro")
-
-                if chave is None:
-                    registros_auxiliares.append(registro)
-                else:
-                    registros_por_quadro.setdefault(chave, []).append(
-                        registro
-                    )
-
-            registros_prontos: list[dict[str, Any]] = []
-            registros_descartados: list[dict[str, Any]] = []
-
-            for chave, registros in registros_por_quadro.items():
-                possui_i2 = any(
-                    registro["mensagem"].get("schema") == SCHEMA_BASE_QUADRO
-                    for registro in registros
-                )
-
-                if possui_i2:
-                    registros_prontos.extend(registros)
-                else:
-                    registros_descartados.extend(registros)
-
-                    logger.warning(
-                        "Quadro descartado por ausência de I2: "
-                        "session=%s source=%s frame=%s",
-                        chave[0],
-                        chave[1],
-                        chave[2],
-                    )
-
-            if registros_descartados:
-                self._marcar_processados(registros_descartados)
-
-            registros_prontos.extend(registros_auxiliares)
-
-            # A janela permanece no buffer enquanto o processamento
-            # não terminar com sucesso.
-            if registros_prontos:
-                self._processar_registros(registros_prontos)
-
-            # Somente depois do processamento bem-sucedido os quadros
-            # são registrados como fechados.
-            for chave in registros_por_quadro:
-                self._registrar_quadro_fechado(chave)
-
-            # Remove a janela apenas depois de concluir todas as etapas.
-            del self.janelas[session_id]
-
-
-
-    def _fechar_mensagens_sem_sessao(self, agora: float) -> None:
-        """Processa mensagens sem sessão sem perdê-las em caso de falha."""
-        prontas = [
-            item["registro"]
-            for item in self.sem_sessao
-            if agora - item["inicio"] >= self.tempo_espera
-        ]
-
-        if not prontas:
-            return
-
-        # Processa primeiro. Se houver falha, as mensagens permanecem
-        # no buffer para uma nova tentativa.
-        self._processar_registros(prontas)
-
-        ids_prontos = {id(registro) for registro in prontas}
-
-        self.sem_sessao = [
-            item
-            for item in self.sem_sessao
-            if id(item["registro"]) not in ids_prontos
-        ]
-
-
-    def _fechar_buffers_maduros(self) -> None:
-        """Fecha todas as janelas cujo tempo de espera terminou."""
-        agora = time.monotonic()
-
-        self._fechar_janelas_maduras(agora)
-        self._fechar_mensagens_sem_sessao(agora)
-
-
-
-    def executar(self) -> None:
-        """Inicia o consumo contínuo do Kafka."""
-
-        self._parar.clear()
-
-        import signal
-        import threading
-
-        sinais_originais = {}
-        thread_principal = (
-            threading.current_thread() is threading.main_thread()
-        )
-
-        def solicitar_parada(signum, frame):
-            logger.info(
-                "Sinal %s recebido. Encerrando o consumo Kafka.",
-                signum,
-            )
-            self._parar.set()
-
-        try:
-            if thread_principal:
-                for sinal in (signal.SIGINT, signal.SIGTERM):
-                    sinais_originais[sinal] = signal.getsignal(sinal)
-                    signal.signal(sinal, solicitar_parada)
-
-            self._criar_clientes()
-
-            if self.consumer is None:
-                raise RuntimeError(
-                    "Consumidor Kafka não foi inicializado."
-                )
-
-            logger.info(
-                "Adaptador Kafka S2 iniciado. Espera por quadro: %s ms; "
-                "sincronismo do motor: %s ms.",
-                KAFKA_FRAME_WAIT_MS,
-                SINCRONISMO_FUSAO_MS,
-            )
-
-            while not self._parar.is_set():
-                self._fechar_buffers_maduros()
-
-                if self._total_bufferizado() >= KAFKA_BATCH_MAX_MESSAGES:
-                    time.sleep(0.01)
-                    continue
-
-                mensagem_kafka = self.consumer.poll(
-                    KAFKA_POLL_TIMEOUT_SECONDS
-                )
-
-                if mensagem_kafka is None:
-                    continue
-
-                erro = mensagem_kafka.error()
-
-                if erro is not None:
-                    if erro.code() == KafkaError._PARTITION_EOF:
-                        continue
-
-                    raise RuntimeError(
-                        f"Erro no consumo Kafka: {erro}"
-                    )
-
-                registro = {
-                    "topic": mensagem_kafka.topic(),
-                    "partition": mensagem_kafka.partition(),
-                    "offset": mensagem_kafka.offset(),
-                    "mensagem": None,
-                }
-
-                self._registrar_offset(registro)
-
-                try:
-                    valor = mensagem_kafka.value()
-
-                    if valor is None:
-                        raise ValueError(
-                            "Mensagem Kafka recebida sem conteúdo."
-                        )
-
-                    registro["mensagem"] = _decodificar_mensagem(valor)
-
-                except ValueError as exc:
-                    logger.warning(
-                        "Registro Kafka inválido descartado: topic=%s "
-                        "partition=%s offset=%s erro=%s",
-                        registro["topic"],
-                        registro["partition"],
-                        registro["offset"],
-                        exc,
-                    )
-
-                    self._marcar_processados([registro])
-                    continue
-
-                self._adicionar_mensagem(
-                    registro,
-                    time.monotonic(),
-                )
-
-        except KeyboardInterrupt:
-            logger.info("Interrupção solicitada pelo usuário.")
-
-        finally:
-            try:
-                if self.offsets_pendentes:
-                    logger.info(
-                        "Encerrando com %s partição(ões) contendo offsets "
-                        "pendentes. Eles serão reprocessados posteriormente.",
-                        len(self.offsets_pendentes),
-                    )
-
-                if self.producer is not None:
-                    try:
-                        pendentes = self.producer.flush(10.0)
-
-                        if pendentes:
-                            logger.error(
-                                "%s mensagem(ns) ainda pendentes no produtor.",
-                                pendentes,
-                            )
-
-                    except Exception:
-                        logger.exception(
-                            "Erro ao finalizar produtor Kafka."
-                        )
-
-                if self.consumer is not None:
-                    try:
-                        self.consumer.close()
-                    except Exception:
-                        logger.exception(
-                            "Erro ao fechar consumidor Kafka."
-                        )
-
-            finally:
-                for sinal, handler_original in sinais_originais.items():
-                    try:
-                        signal.signal(sinal, handler_original)
-                    except Exception:
-                        logger.exception(
-                            "Erro ao restaurar handler do sinal %s.",
-                            sinal,
-                        )
-
-                logger.info("Adaptador Kafka S2 encerrado.")
-
-def executar_kafka(camada_s2: Any) -> None:
-    """Ponto de entrada utilizado pelo main.py."""
-    adaptador = AdaptadorKafkaS2(camada_s2)
-    adaptador.executar()
+                    producer.produce(topic,key=k.encode(),value=dump(m).encode(),on_delivery=ack); break
+                except BufferError: producer.poll(0.1)
+        pending=producer.flush(30)
+        # Preserve whole-batch order on partial failure. Stable message IDs
+        # allow downstream deduplication if previously delivered rows replay.
+        if pending or errors or len(ok)!=len(batch): raise RuntimeError(f'OUTBOX_DELIVERY_FAILED pending={pending} errors={errors}; retained for restart')
+        store.delivered(ok)
+        LOG.debug('OUTBOX_DELIVERED %d',len(ok))
+    executar=run
+
+def executar_kafka(settings=None,catalog=None,rules=None): AdaptadorKafkaS2(settings,catalog,rules).run()

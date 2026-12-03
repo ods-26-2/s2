@@ -1,0 +1,6 @@
+Synthetic fixture, not real Kafka messages. No publication.
+input: {'ods.s2.rules.command': 1, 'ods.i2.tracks': 3037, 'ods.s1.position': 3037, 'ods.s1.zone_transition': 80, 'ods.s1.zone_occupancy': 76}
+output: {'ods.s2.rules.reply': 1, 'ods.s2.entity': 3037, 'ods.s2.event': 105}
+event_type/phase: {'ZONE_ENTER/STARTED': 41, 'ZONE_ENTER/ENDED': 39, 'OCCUPANCY_ABOVE/STARTED': 13, 'OCCUPANCY_ABOVE/ENDED': 12}
+summary: {"transport": {"received:ods.s2.rules.command": 1, "received:ods.i2.tracks": 3037, "received:ods.s1.position": 3037, "received:ods.s1.zone_transition": 80, "received:ods.s1.zone_occupancy": 76, "processed": 6231}, "engine": {"rules_unverified_zone": 1, "rules_applied": 1, "i2_frames_processed": 3037, "ods.s2.entity_published_pending": 3037, "occupancy_processed": 76, "ods.s2.event_published_pending": 105, "event_started": 54, "transition_processed": 80, "event_ended": 51}, "rules": {"A3": {"version": "rules-a3-1", "ids": ["a3-zone_enter", "a3-occupancy_above"]}}, "inbox": 0, "outbox": 3143, "quarantine": 0, "sessions": 1, "artifacts": {}, "artifact_pending": {}, "closed_sessions": 0}
+elapsed seconds: 3.035

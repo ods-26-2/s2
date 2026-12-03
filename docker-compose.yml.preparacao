@@ -1,0 +1,13 @@
+services:
+  s2:
+    build: .
+    container_name: ods-s2
+    command: ["--kafka"]
+    env_file:
+      - .env
+    environment:
+      S2_STATE_DIR: /app/data/state
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    stop_grace_period: 45s

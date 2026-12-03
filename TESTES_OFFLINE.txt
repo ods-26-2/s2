@@ -1,0 +1,103 @@
+test_a5_catalog_without_body_part (test_compatibility.CompatibilityTests.test_a5_catalog_without_body_part) ... RULES_ZONE_UNVERIFIED owner=A5 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_authoritative_zone_validation (test_compatibility.CompatibilityTests.test_authoritative_zone_validation) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['nonexistent']
+RULES_REJECTED owner=A3 id=5ddf77c2-2a8e-4785-b845-facc710c25a8 error=Unknown or unverified zones: nonexistent
+ok
+test_b1_entity_enum_does_not_export_uncertain_item (test_compatibility.CompatibilityTests.test_b1_entity_enum_does_not_export_uncertain_item) ... ok
+test_b1_json_schemas_all_output_profiles (test_compatibility.CompatibilityTests.test_b1_json_schemas_all_output_profiles) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+RULES_REJECTED owner=A5 id=8bdfc7b4-4e05-4012-85fa-03a031a5d803 error=Unknown event_type: 'invalid'
+ok
+test_cross_camera_lost_closes (test_compatibility.CompatibilityTests.test_cross_camera_lost_closes) ... ok
+test_delayed_ppe_in_one_batch_sorted (test_compatibility.CompatibilityTests.test_delayed_ppe_in_one_batch_sorted) ... ok
+test_late_ppe_exact_frame_and_duration (test_compatibility.CompatibilityTests.test_late_ppe_exact_frame_and_duration) ... RULES_ZONE_UNVERIFIED owner=A5 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_late_ppe_wrong_detection_ignored (test_compatibility.CompatibilityTests.test_late_ppe_wrong_detection_ignored) ... ok
+test_output_guard (test_compatibility.CompatibilityTests.test_output_guard) ... ok
+test_p6_real_minimal_session_envelope (test_compatibility.CompatibilityTests.test_p6_real_minimal_session_envelope) ... P6_SESSION_START_WITHOUT_ID: metadata only; no identity inferred
+ok
+test_pause_does_not_close_stop_does (test_compatibility.CompatibilityTests.test_pause_does_not_close_stop_does) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_registry_reject_path_escape_and_unapproved_http (test_compatibility.CompatibilityTests.test_registry_reject_path_escape_and_unapproved_http) ... ok
+test_registry_sha_retry_and_persist (test_compatibility.CompatibilityTests.test_registry_sha_retry_and_persist) ... ARTIFACT_RETRY kind=PPE_CATALOG owner=A5 version=ppe_catalog-a5-1 error=Artifact SHA-256 mismatch
+ok
+test_replay_and_artifact_topics_are_official (test_compatibility.CompatibilityTests.test_replay_and_artifact_topics_are_official) ... ok
+test_rpc_repeat_rebuilt_envelope (test_compatibility.CompatibilityTests.test_rpc_repeat_rebuilt_envelope) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_rules_from_registry_then_rpc (test_compatibility.CompatibilityTests.test_rules_from_registry_then_rpc) ... RULES_ZONE_UNVERIFIED owner=A5 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_session_close_only_explicit_previous (test_compatibility.CompatibilityTests.test_session_close_only_explicit_previous) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_session_close_waits_for_durable_inbox (test_compatibility.CompatibilityTests.test_session_close_waits_for_durable_inbox) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_internal_parameters_not_forwarded (test_s2.ConfigTests.test_internal_parameters_not_forwarded) ... ok
+test_debounce_between_crossings (test_s2.EngineTests.test_debounce_between_crossings) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_duplicate_i2_frame_no_duplicate_entity (test_s2.EngineTests.test_duplicate_i2_frame_no_duplicate_entity) ... ok
+test_dwell (test_s2.EngineTests.test_dwell) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_empty_no_fake_events (test_s2.EngineTests.test_empty_no_fake_events) ... ok
+test_enter_exit_lifecycle_and_uuid (test_s2.EngineTests.test_enter_exit_lifecycle_and_uuid) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_enter_persistence (test_s2.EngineTests.test_enter_persistence) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_exit_after_lost (test_s2.EngineTests.test_exit_after_lost) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_fusion_metric_and_no_pixels_fusion (test_s2.EngineTests.test_fusion_metric_and_no_pixels_fusion) ... ok
+test_invalid_rule_type (test_s2.EngineTests.test_invalid_rule_type) ... RULES_REJECTED owner=A3 id=c6e4a734-200c-4b18-a966-955c525a6e2c error=Unknown event_type: 'bad'
+ok
+test_invalid_rule_type_array_correlated_error (test_s2.EngineTests.test_invalid_rule_type_array_correlated_error) ... RULES_REJECTED owner=A3 id=310b7bf5-24f6-41b1-a9ed-83227e8aa3c4 error=Unknown event_type: ['invalid']
+ok
+test_late_i2_not_lost_and_no_live_rewind (test_s2.EngineTests.test_late_i2_not_lost_and_no_live_rewind) ... I2_LATE_FRAME processed without rewinding live state session=cd4fd94f-7d82-4f00-a3b1-f33370aa48b3 source=VER6 frame=1
+ok
+test_late_s1_enriches_latest_without_duplicate_entity (test_s2.EngineTests.test_late_s1_enriches_latest_without_duplicate_entity) ... ok
+test_late_session_start_does_not_reset (test_s2.EngineTests.test_late_session_start_does_not_reset) ... ok
+test_local_reidentification_after_track_loss (test_s2.EngineTests.test_local_reidentification_after_track_loss) ... ok
+test_multiple_s1_versions_union (test_s2.EngineTests.test_multiple_s1_versions_union) ... ok
+test_no_fusion_different_spaces (test_s2.EngineTests.test_no_fusion_different_spaces) ... ok
+test_no_merge_same_camera (test_s2.EngineTests.test_no_merge_same_camera) ... ok
+test_occupancy_below_and_persistence (test_s2.EngineTests.test_occupancy_below_and_persistence) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_occupancy_by_class_and_threshold (test_s2.EngineTests.test_occupancy_by_class_and_threshold) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_occupancy_no_initial_crossing (test_s2.EngineTests.test_occupancy_no_initial_crossing) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_pending_enter_recovered (test_s2.EngineTests.test_pending_enter_recovered) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_pending_expiry_no_invented_entity (test_s2.EngineTests.test_pending_expiry_no_invented_entity) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+TRANSITION_UNRESOLVED session=cd4fd94f-7d82-4f00-a3b1-f33370aa48b3 id=1c44e783-668d-4fb2-a9ad-9298e06ee374
+ok
+test_ppe_real_join_and_uncertain (test_s2.EngineTests.test_ppe_real_join_and_uncertain) ... ok
+test_rule_immutable_and_error_correlation (test_s2.EngineTests.test_rule_immutable_and_error_correlation) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+RULES_REJECTED owner=A3 id=88a1b0d3-ac97-4012-ba6b-f48360ea9f57 error=Artifact version already used with different content
+ok
+test_rules_isolation_and_version (test_s2.EngineTests.test_rules_isolation_and_version) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+RULES_ZONE_UNVERIFIED owner=A5 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_session_isolation (test_s2.EngineTests.test_session_isolation) ... ok
+test_stationary (test_s2.EngineTests.test_stationary) ... ok
+test_atomic_rules_state_and_reply_survive_restart (test_s2.StoreTests.test_atomic_rules_state_and_reply_survive_restart) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_failed_delivery_retains_outbox (test_s2.StoreTests.test_failed_delivery_retains_outbox) ... ok
+test_invalid_envelope_does_not_block_valid (test_s2.StoreTests.test_invalid_envelope_does_not_block_valid) ... QUARANTINE topic=ods.i2.tracks partition=0 offset=0 reason=Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+ok
+test_outbox_and_pending_transition_restart (test_s2.StoreTests.test_outbox_and_pending_transition_restart) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_replay_size_3037_frames (test_s2.StoreTests.test_replay_size_3037_frames) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+test_rollback_on_internal_error_keeps_inbox (test_s2.StoreTests.test_rollback_on_internal_error_keeps_inbox) ... PROCESS_BATCH_FAILED pending inputs retained; no data deleted
+Traceback (most recent call last):
+  File "/mnt/data/S2_6C_COMPATIBILIDADE/components/S2/kafka_adapter.py", line 108, in process_ready
+    outputs=self.engine.process([json.loads(r[2]) for r in rows],wall=at,pending_sessions=pending_sessions)
+  File "/mnt/data/S2_6C_COMPATIBILIDADE/tests/test_s2.py", line 117, in fail
+    def fail(*a,**k): raise RuntimeError('simulated error')
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: simulated error
+ok
+test_s1_arrival_before_i2_not_closed (test_s2.StoreTests.test_s1_arrival_before_i2_not_closed) ... ok
+test_streaming_batches_out_of_order (test_s2.StoreTests.test_streaming_batches_out_of_order) ... RULES_ZONE_UNVERIFIED owner=A3 zones=['a3-81487c2f86e4-zona_3-1']
+ok
+
+----------------------------------------------------------------------
+Ran 54 tests in 3.674s
+
+OK

@@ -1,3 +1,2 @@
-shapely>=2.0
-pytest>=8.0
-confluent-kafka>=2.3,<3.0
+confluent-kafka>=2.6,<3
+jsonschema>=4.23,<5
